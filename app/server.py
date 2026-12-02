@@ -729,6 +729,109 @@ async def run_maps_job(job):
         job["blocked_done"] = True
         save(True)
     job["stats"]["warnings"] = _health_warnings(job)
+    _record_history(job)
+
+
+# ---------------------------------------------------------------- run history
+# One small line per finished maps job, kept for good (job files are deleted after KEEP_DAYS). It is what the
+# email-rate warning compares against, and what lets an odd run be diagnosed weeks later. ~2 KB a run.
+HISTORY_FILE = os.path.join(DATA_DIR, "history.jsonl")
+HISTORY_MAX_LINES = 5000
+
+
+# runs from before the history file existed (from the sheet's Cost Breakdown tab), so the per-category email-rate
+# check works from the first run instead of needing two new runs of each category first
+_SEED = {"plumbers": [(18870, 8691), (15133, 6738), (16824, 8349), (19880, 9127), (20303, 9313), (19651, 8125),
+                      (20495, 8464), (19939, 8151)],
+         "roofers": [(18949, 9023), (18049, 8528), (19178, 9590), (21420, 10949), (20254, 9299), (11968, 5603),
+                     (15847, 6816), (19768, 8552)],
+         "hvac": [(20081, 7776), (17267, 6556), (20683, 6635)],
+         "auto repair": [(43667, 18319), (45011, 18583), (41186, 16125), (49724, 18205), (53587, 21897)]}
+
+
+def _seed_history():
+    if os.path.exists(HISTORY_FILE):
+        return
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(HISTORY_FILE, "w") as f:
+            for cat, runs in _SEED.items():
+                for i, (sites, with_email) in enumerate(runs):
+                    f.write(json.dumps({"id": f"seed-{cat}-{i}", "category": cat, "seeded": True,
+                                        "email_rate": round(with_email / sites, 4),
+                                        "emails": {"unique_sites": sites, "with_email_so_far": with_email}},
+                                       separators=(",", ":")) + "\n")
+    except Exception:
+        traceback.print_exc()
+
+
+async def history_view(request):
+    if not authed(request):
+        return deny()
+    cat = request.query.get("category", "").strip().lower() or None
+    return web.json_response(_history(cat, limit=int(request.query.get("limit", "50"))))
+
+
+def _category_of(job):
+    return str((job.get("params") or {}).get("category", "")).strip().lower()
+
+
+def _history(category=None, limit=None):
+    out = []
+    try:
+        with open(HISTORY_FILE) as f:
+            for line in f:
+                try:
+                    h = json.loads(line)
+                except ValueError:
+                    continue
+                if category is None or h.get("category") == category:
+                    out.append(h)
+    except OSError:
+        pass
+    return out[-limit:] if limit else out
+
+
+def _record_history(job):
+    try:
+        est = job["stats"].get("emails", {})
+        sites = est.get("unique_sites") or 0
+        keep = ("unique_sites", "with_email_so_far", "listings_with_email", "sites_per_min", "errors_first_pass",
+                "errors", "filtered", "blocked_retrying", "blocked_unlocked", "recovered_from_blocked",
+                "retry_recovered", "pages_hist")
+        st = _collect_stats(job)
+        rec = {"id": job["id"], "job_key": job.get("job_key", ""), "category": _category_of(job),
+               "states": (job.get("params") or {}).get("states"), "created_at": round(job["created_at"]),
+               "finished_at": round(time.time()),
+               "email_rate": round((est.get("with_email_so_far") or 0) / sites, 4) if sites else None,
+               "emails": {k: est[k] for k in keep if k in est},
+               "maps_cost": (st.get("maps") or {}).get("cost"), "reviews_cost": (st.get("reviews") or {}).get("cost_total"),
+               "proxy": job["stats"].get("proxy"), "warnings": job["stats"].get("warnings", [])}
+        if any(h.get("id") == job["id"] for h in _history(rec["category"])):
+            return  # a resumed job that already finished once
+        with open(HISTORY_FILE, "a") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        # trim rarely (only when far over the cap), so it never costs anything on a normal run
+        if os.path.getsize(HISTORY_FILE) > HISTORY_MAX_LINES * 3000:
+            lines = open(HISTORY_FILE).readlines()[-HISTORY_MAX_LINES:]
+            with open(HISTORY_FILE + ".tmp", "w") as f:
+                f.writelines(lines)
+            os.replace(HISTORY_FILE + ".tmp", HISTORY_FILE)
+    except Exception:
+        traceback.print_exc()
+
+
+def _failure_mix(est, sites):
+    """e.g. 'failures: 9% timeouts, 4% dead/unreachable, 16% blocked' from the first crawl."""
+    first = est.get("errors_first_pass") or {}
+    groups = {"timeouts": ("timeout",), "dead/unreachable": ("dns", "connect", "ssl"),
+              "blocked": tuple(k for k in first if is_blocked(k))}
+    parts = []
+    for name, keys in groups.items():
+        n = sum(first.get(k, 0) for k in keys)
+        if n and sites:
+            parts.append(f"{n / sites:.0%} {name}")
+    return ("failures: " + ", ".join(parts)) if parts else ""
 
 
 def _assign_emails(job, rows):
@@ -821,8 +924,22 @@ def _health_warnings(job):
     speed = est.get("sites_per_min") or 0
     if sites > 2000 and 0 < speed < 150:
         out.append(f"crawl ran at {speed:.0f} sites/min (normal is 250-550)")
-    if sites > 500 and with_email < 0.35:
-        out.append(f"only {with_email:.0%} of sites had an email (normal is 46-57%)")
+    if sites > 500:
+        # compare with earlier runs of the same category: hvac and auto repair normally run 37-42%, plumbers and
+        # roofers 43-50%, so one fixed bar either misses real drops or flags normal runs
+        past = [h["email_rate"] for h in _history(_category_of(job), limit=10)
+                if h.get("email_rate") and h.get("id") != job["id"] and (h.get("emails") or {}).get("unique_sites", 0) > 500]
+        if len(past) >= 2:
+            past.sort()
+            mid = past[len(past) // 2]
+            low = with_email < mid - 0.08
+            normal = f"this category's last {len(past)} runs: {past[0]:.0%}-{past[-1]:.0%}"
+        else:
+            low = with_email < 0.30
+            normal = "most categories run 37-50%"
+        if low:
+            mix = _failure_mix(est, sites)
+            out.append(f"only {with_email:.0%} of sites had an email ({normal})" + (f"; {mix}" if mix else ""))
     return out
 
 
@@ -1604,6 +1721,7 @@ async def background(app):
     """On startup: reload saved jobs and continue any that were running or paused.
     Then every RESUME_EVERY seconds retry paused jobs (e.g. after a DataForSEO top-up) and clean up old ones."""
     asyncio.get_running_loop().set_default_executor(DNS_POOL)
+    _seed_history()
     load_jobs()
     for j in sorted(JOBS.values(), key=lambda j: j["created_at"]):
         if j["kind"] in ("maps", "reviewcheck") and j["status"] in ("running", "paused", "queued"):
@@ -1648,6 +1766,7 @@ def make_app():
     app.router.add_get("/locations", locations)
     app.router.add_get("/health", health)
     app.router.add_get("/services", services_status)
+    app.router.add_get("/history", history_view)
     app.router.add_post("/review-check-jobs", create_review_check_job)
     app.router.add_get("/jobs/{job_id}/review-check.xlsx", review_check_file)
     app.cleanup_ctx.append(background)
